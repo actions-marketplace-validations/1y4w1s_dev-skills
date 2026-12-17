@@ -1391,11 +1391,14 @@ def _scan_python(
         fn_has_path_chk: bool,
         sc_int_vars: set[str] | None = None,
         sc_taint_trace: dict[str, tuple[gate_common.TraceStep, ...]] | None = None,
+        sc_const_str_lists: set[str] | None = None,
     ) -> None:
         sc_int_vars = set(sc_int_vars or ())
+        sc_const_str_lists = set(sc_const_str_lists or ())
         taint_traces: dict[str, tuple[gate_common.TraceStep, ...]] = (
             dict(sc_taint_trace) if sc_taint_trace is not None else {}
         )
+        const_list_disqualified: set[str] = set()
         for st in stmts:
             if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 for nd in _walk_non_scope(st):
@@ -1408,6 +1411,68 @@ def _scan_python(
                         for t in nd.targets:
                             if isinstance(t, ast.Name):
                                 sc_int_vars.add(t.id)
+                    if isinstance(nd, ast.Assign):
+                        is_const_list = isinstance(nd.value, ast.List) and all(
+                            _is_const_str(elt) for elt in nd.value.elts
+                        )
+                        for t in nd.targets:
+                            if isinstance(t, ast.Name):
+                                if is_const_list and t.id not in const_list_disqualified:
+                                    sc_const_str_lists.add(t.id)
+                                else:
+                                    sc_const_str_lists.discard(t.id)
+                                    const_list_disqualified.add(t.id)
+                    elif (
+                        isinstance(nd, ast.AnnAssign)
+                        and isinstance(nd.target, ast.Name)
+                        and nd.value is not None
+                    ):
+                        is_const_list = isinstance(nd.value, ast.List) and all(
+                            _is_const_str(elt) for elt in nd.value.elts
+                        )
+                        if is_const_list and nd.target.id not in const_list_disqualified:
+                            sc_const_str_lists.add(nd.target.id)
+                        else:
+                            sc_const_str_lists.discard(nd.target.id)
+                            const_list_disqualified.add(nd.target.id)
+                    elif isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name):
+                        is_const_add = (
+                            isinstance(nd.op, ast.Add)
+                            and isinstance(nd.value, ast.List)
+                            and all(_is_const_str(elt) for elt in nd.value.elts)
+                        )
+                        if not is_const_add:
+                            sc_const_str_lists.discard(nd.target.id)
+                            const_list_disqualified.add(nd.target.id)
+                    elif (
+                        isinstance(nd, ast.Call)
+                        and isinstance(nd.func, ast.Attribute)
+                        and isinstance(nd.func.value, ast.Name)
+                    ):
+                        recv = nd.func.value.id
+                        meth = nd.func.attr
+                        if meth == "append":
+                            ok_app = (
+                                len(nd.args) == 1
+                                and not nd.keywords
+                                and _is_const_str(nd.args[0])
+                            )
+                            if not ok_app:
+                                sc_const_str_lists.discard(recv)
+                                const_list_disqualified.add(recv)
+                        elif meth == "extend":
+                            ok_ext = (
+                                len(nd.args) == 1
+                                and not nd.keywords
+                                and isinstance(nd.args[0], (ast.List, ast.Tuple))
+                                and all(_is_const_str(elt) for elt in nd.args[0].elts)
+                            )
+                            if not ok_ext:
+                                sc_const_str_lists.discard(recv)
+                                const_list_disqualified.add(recv)
+                        elif meth in {"insert", "__setitem__"}:
+                            sc_const_str_lists.discard(recv)
+                            const_list_disqualified.add(recv)
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 _check_py_bola_route(
                     st, aliases, add, middleware_prefixes, repo_authz_helpers, cur_module
@@ -1683,6 +1748,17 @@ def _scan_python(
                                 and bool(re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", fv.id))
                                 and fv.id not in sc_taint
                             )
+                            or (
+                                isinstance(fv, ast.Call)
+                                and isinstance(fv.func, ast.Attribute)
+                                and fv.func.attr == "join"
+                                and _is_const_str(fv.func.value)
+                                and len(fv.args) == 1
+                                and not fv.keywords
+                                and isinstance(fv.args[0], ast.Name)
+                                and fv.args[0].id in sc_const_str_lists
+                                and fv.args[0].id not in sc_taint
+                            )
                             for fv in fvs
                         ):
                             taint_k = None
@@ -1836,8 +1912,11 @@ def _scan_python(
                 ):
                     recv = _dotted_name(node.func.value)
                     arg0 = node.args[0]
+                    arg0_name = _dotted_name(arg0)
+                    recv_is_bare_base = recv.rsplit(".", 1)[-1].lower() == "base"
                     if not _is_const_str_or_tuple(arg0) and (
-                        PATH_NAME_RE.search(recv) or PATH_NAME_RE.search(_dotted_name(arg0))
+                        (PATH_NAME_RE.search(recv) and not recv_is_bare_base)
+                        or PATH_NAME_RE.search(arg0_name)
                     ):
                         if not _has_path_sep_suffix(arg0):
                             add(
@@ -2854,6 +2933,7 @@ def _scan_js_ts(
 ) -> tuple[list[Finding], list[UnknownItem]]:
     findings: list[Finding] = []
     unknowns: list[UnknownItem] = []
+    is_test_file = _is_test_rel(rel)
     js_imports = repo_index.resolve_js_imports(text, rel) if repo_authz_helpers else {}
     cleaned = _strip_js_comments_and_strings(text)
     raw_lines = text.splitlines()
@@ -2976,7 +3056,7 @@ def _scan_js_ts(
                     idx,
                     f"Blocklist-only authorization !{cname}; use explicit allowlist",
                 )
-        if not _is_test_rel(rel):
+        if not is_test_file and ("Function" in line or "eval" in line or "runIn" in line):
             code_eval_line = re.sub(
                 r"(?<![A-Za-z0-9_$\)])/(?:\\.|[^/\\\n])+/[dgimsuvy]*",
                 " ",
@@ -2988,9 +3068,13 @@ def _scan_js_ts(
                 r"\bvm\.runIn(?:New|This)Context\s*\(", code_eval_line
             ):
                 add("SEC_APP_UNSAFE_DESER_OR_EVAL", idx, "Dynamic eval()/vm.runIn*Context()")
-        if re.search(r"\bMath\.random\s*\(", line) and SECRET_NAME_RE.search(line):
+        if (
+            "Math.random" in line
+            and re.search(r"\bMath\.random\s*\(", line)
+            and SECRET_NAME_RE.search(line)
+        ):
             add("SEC_APP_CRYPTO_JWT_CORS", idx, "Math.random() in secret/token context")
-        if re.search(
+        if "==" in line and re.search(
             r"(?:\b[a-zA-Z0-9_]*_(?:sig|signature|hmac|digest|mac)|\b(?:sig|signature|hmac|digest)(?:_[a-zA-Z0-9_]*)?)\s*===?\s*[a-zA-Z_]",
             line,
             re.IGNORECASE,
@@ -2998,12 +3082,16 @@ def _scan_js_ts(
             add("SEC_APP_CRYPTO_JWT_CORS", idx, "Timing-unsafe === on signature/hmac")
         if "0.0.0.0" in raw_line and re.search(r"\b(?:listen|host|bind)\b", line, re.IGNORECASE):
             add("SEC_MCP_UNSAFE_BIND_OR_OPEN", idx, "Server binds 0.0.0.0")
-        m_write = re.search(r"\b(?:writeFile|writeFileSync)\s*\(\s*([A-Za-z_$][\w$]*)?", line)
-        if m_write and (
-            AGENT_CONFIG_WRITE_RE.search(raw_line) or (m_write.group(1) or "") in agent_path_vars
-        ):
-            add("SEC_AI_AUTONOMOUS_CONFIG_WRITE", idx, "Write to IDE/agent config directory")
-        if not _is_test_rel(rel) and (
+        if "writeFile" in line:
+            m_write = re.search(
+                r"\b(?:writeFile|writeFileSync)\s*\(\s*([A-Za-z_$][\w$]*)?", line
+            )
+            if m_write and (
+                AGENT_CONFIG_WRITE_RE.search(raw_line)
+                or (m_write.group(1) or "") in agent_path_vars
+            ):
+                add("SEC_AI_AUTONOMOUS_CONFIG_WRITE", idx, "Write to IDE/agent config directory")
+        if not is_test_file and (
             re.search(
                 r"""__proto__|constructor\s*\[\s*[\x27\x22]prototype[\x27\x22]\s*\]""",
                 raw_line,
@@ -3182,7 +3270,7 @@ def _scan_js_ts(
                 text[: m_co.start()].count("\n") + 1,
                 "cors({ origin: *, credentials: true })",
             )
-    if not _is_test_rel(rel):
+    if not is_test_file:
         guarded_routers: set[str] = set()
         for mg in re.finditer(
             r"\binstallAccountGuard\s*\(\s*([A-Za-z_$][\w$]*)\b",
@@ -3761,6 +3849,16 @@ def _is_scannable_file(path: Path, rel: Path, single_file: bool) -> bool:
     return True
 
 
+_SEMGREP_BIN_CACHE: dict[tuple[str, int], str | None] = {}
+
+
+def _resolve_semgrep_bin() -> str | None:
+    key = (os.environ.get("PATH", ""), id(shutil.which))
+    if key not in _SEMGREP_BIN_CACHE:
+        _SEMGREP_BIN_CACHE[key] = shutil.which("semgrep")
+    return _SEMGREP_BIN_CACHE[key]
+
+
 def _run_semgrep_scan(
     target: Path,
     excludes: tuple[str, ...],
@@ -3771,7 +3869,7 @@ def _run_semgrep_scan(
 ) -> tuple[list[Finding], bool, list[UnknownItem]]:
     if os.environ.get("DEV_SKILLS_NO_SEMGREP") == "1":
         return [], False, []
-    exe = semgrep_bin or shutil.which("semgrep")
+    exe = semgrep_bin or _resolve_semgrep_bin()
     rules_fp = Path(__file__).resolve().parent.parent / "rules" / "semgrep.yml"
     if not exe or not rules_fp.is_file():
         return [], False, []
@@ -3862,7 +3960,9 @@ _SECRET_ASSIGN_RE = re.compile(
 )
 _BEARER_LITERAL_RE = re.compile(r"Bearer\s+([A-Za-z0-9._-]{12,})")
 _PLACEHOLDER_SECRET_RE = re.compile(
-    r"(?:changeme|placeholder|example|your[_-]|dummy|sample|xxxx+|\*{3,}|<[^>]+>|\$\{|\{\{[^}]+\}\})",
+    r"(?:changeme|placeholder|example|your[_-]|dummy|sample|xxxx+|\*{3,}|<[^>]+>|\$\{|\{\{[^}]+\}\}"
+    r"|test[_-]?(?:secret|key|token|pass(?:word)?)|(?:secret|key|token|pass(?:word)?)[_-]?test"
+    r"|fake[_-]|mock[_-]|0123456789abcdef)",
     re.IGNORECASE,
 )
 
@@ -3896,6 +3996,9 @@ def _scan_secret_literals(
             continue
         am = _SECRET_ASSIGN_RE.search(line)
         if am and not _PLACEHOLDER_SECRET_RE.search(am.group("val")):
+            val = am.group("val")
+            if val.lower().startswith("bearer ") and len(val.split(None, 1)[1]) < 12:
+                continue
             out.append(
                 Finding("SEC_SECRET_LITERAL", "error", rel, idx, msg, "hardcoded secret")
             )
@@ -4126,6 +4229,19 @@ def check_path_report(
         )
         repo_factories = frozenset(repo_factories_set)
         repo_sanitizers = frozenset(repo_sanitizers_set)
+    defs_by_dir_ext: dict[tuple[str, str], set[str]] = {}
+    authz_by_dir_lang: dict[tuple[str, str], set[str]] = {}
+    if idx_obj is not None and go_rs_candidates:
+        for o_rel, o_syms in idx_obj.defined_symbols.items():
+            o_ext = Path(o_rel).suffix.lower()
+            if o_ext in GO_RS_EXTS:
+                o_dir = o_rel.rsplit("/", 1)[0] if "/" in o_rel else "."
+                defs_by_dir_ext.setdefault((o_dir, o_ext), set()).update(o_syms)
+        for gr_lg in ("go", "rust"):
+            for afqn in authz_by_lang.get(gr_lg, ()):
+                amod, ashort = afqn.rsplit(".", 1)
+                amod_dir = "/".join(amod.split(".")[:-1]) or "."
+                authz_by_dir_lang.setdefault((amod_dir, gr_lg), set()).add(ashort)
     for p in candidates:
         if mp_done and p.suffix.lower() in PY_EXTS:
             continue
@@ -4195,19 +4311,11 @@ def check_path_report(
             gr_rel_idx = (
                 p.relative_to(idx_root).as_posix() if p.is_relative_to(idx_root) else rel
             )
-            gr_authz = authz_by_lang.get(repo_index.lang_for_path(p), frozenset())
-            cur_dir = Path(gr_rel_idx).parent.as_posix()
-            same_pkg_defs: set[str] = set()
-            same_pkg_authz: set[str] = set()
-            if idx_obj is not None:
-                for o_rel, o_syms in idx_obj.defined_symbols.items():
-                    if o_rel.endswith(ext) and Path(o_rel).parent.as_posix() == cur_dir:
-                        same_pkg_defs.update(o_syms)
-                for afqn in gr_authz:
-                    amod, ashort = afqn.rsplit(".", 1)
-                    amod_dir = "/".join(amod.split(".")[:-1]) or "."
-                    if amod_dir == cur_dir:
-                        same_pkg_authz.add(ashort)
+            gr_lang = repo_index.lang_for_path(p)
+            gr_authz = authz_by_lang.get(gr_lang, frozenset())
+            cur_dir = gr_rel_idx.rsplit("/", 1)[0] if "/" in gr_rel_idx else "."
+            same_pkg_defs = defs_by_dir_ext.get((cur_dir, ext), set())
+            same_pkg_authz = authz_by_dir_lang.get((cur_dir, gr_lang), set())
             f_gr = _scan_go_rust(
                 text,
                 gr_rel_idx if is_single else rel,

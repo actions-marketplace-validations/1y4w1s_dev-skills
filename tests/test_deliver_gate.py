@@ -1458,6 +1458,36 @@ class TestDeliverGate(unittest.TestCase):
             self.assertEqual(rep_excl["unknowns"], [])
             self.assertIn("diff_base", rep_excl)
 
+    def test_standard_diff_mode_scans_rel_gate_code_and_changelog(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "config", "user.email", "t@e.st"], cwd=root, check=True, capture_output=True
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test"], cwd=root, check=True, capture_output=True
+            )
+            (root / "probe.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## [1.0.0]\n\n### Added\n- init\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True
+            )
+            (root / "probe.py").write_text(
+                "@app.get('/readyz')\ndef readyz():\n    return {'ok': True}\n",
+                encoding="utf-8",
+            )
+            (root / "CHANGELOG.md").write_text("# Broken changelog\n", encoding="utf-8")
+            rep = deliver_gate.run_deliver_gate(root, diff_base="HEAD", profile="standard")
+            rules = {f["rule_id"] for f in rep["findings"]}
+            self.assertIn("REL_HARDCODED_READY_OK", rules)
+            self.assertIn("REL_CHANGELOG_INVALID_FORMAT", rules)
+
     def test_full_tier_partial_pass_surfaces_skipped_engines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -2569,6 +2599,220 @@ class TestDeliverGate(unittest.TestCase):
                 self.assertIn(required, by_name)
                 self.assertTrue(by_name[required]['passed'], by_name[required])
 
+    def test_vibecheck_semantic_alias_dedups_and_enriches_fix_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / 'api.ts').write_text(
+                'export function h(res: any, err: any) {\n'
+                '  return res.status(500).json({ error: err.stack });\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            fake_rep = {
+                'schema_version': 1,
+                'passed': False,
+                'profile': 'fast',
+                'scanned_files': 1,
+                'findings': [
+                    {
+                        'rule_id': 'VC_ERROR_LEAK',
+                        'severity': 'high',
+                        'file': 'api.ts',
+                        'line': 2,
+                        'summary': 'Raw error stack returned to client',
+                        'fix_prompt': (
+                            'Return a generic error message and log err.stack server-side.'
+                        ),
+                    },
+                    {
+                        'rule_id': 'VC_ENV_NOT_IGNORED',
+                        'severity': 'high',
+                        'file': '.env',
+                        'line': 1,
+                        'summary': '.env not ignored',
+                        'fix_prompt': 'Add .env to .gitignore.',
+                    },
+                ],
+                'project_guards': [],
+            }
+            with patch.object(deliver_gate, '_run_vibecheck_preflight', return_value=fake_rep):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = deliver_gate.main(
+                        ['check', str(repo), '--with-vibecheck', '--format', 'json']
+                    )
+            self.assertEqual(rc, 1, buf.getvalue())
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(rep['vibecheck']['schema_version'], 1)
+            self.assertEqual(rep['vibecheck']['deduped_findings'], 1)
+            self.assertEqual(rep['vibecheck']['added_findings'], 1)
+            rule_ids = [f['rule_id'] for f in rep['findings']]
+            self.assertIn('BE_RAW_ERROR_LEAK', rule_ids)
+            self.assertNotIn('VC_ERROR_LEAK', rule_ids)
+            self.assertIn('VC_ENV_NOT_IGNORED', rule_ids)
+            be_item = next(f for f in rep['findings'] if f['rule_id'] == 'BE_RAW_ERROR_LEAK')
+            self.assertEqual(
+                be_item.get('fix_prompt'),
+                'Return a generic error message and log err.stack server-side.',
+            )
+
+    def test_agent_format_shows_top_five_with_fix_prompt_and_remaining_summary(self) -> None:
+        rep = {
+            'passed': False,
+            'checked': ['sec_gate', 'be_gate', 'vibecheck'],
+            'failures': ['sec_gate: 3 finding(s)', 'be_gate: 4 finding(s)'],
+            'findings': [
+                {
+                    'rule_id': 'BE_RAW_ERROR_LEAK',
+                    'severity': 'high',
+                    'file': f'src/f{i}.py',
+                    'line': i,
+                    'message': f'leak {i}',
+                    'fix_prompt': f'Sanitize response {i}',
+                }
+                for i in range(1, 5)
+            ]
+            + [
+                {
+                    'rule_id': 'SEC_SECRET_LITERAL',
+                    'severity': 'critical',
+                    'file': 'src/auth.py',
+                    'line': 10,
+                    'message': 'hardcoded key',
+                    'fix_prompt': 'Move key to environment variable.',
+                },
+                {
+                    'rule_id': 'UI_TRANSITION_ALL',
+                    'severity': 'medium',
+                    'file': 'src/a.css',
+                    'line': 3,
+                    'message': 'avoid transition all',
+                },
+                {
+                    'rule_id': 'UI_TRANSITION_ALL',
+                    'severity': 'medium',
+                    'file': 'src/b.css',
+                    'line': 8,
+                    'message': 'avoid transition all',
+                },
+            ],
+            'warnings': ['vibecheck skipped: optional'],
+        }
+        rendered = deliver_gate._to_agent_summary(rep)
+        self.assertIn(
+            '[FAIL] deliver_gate: 7 finding(s), 2 gate failure(s) -- showing top 5', rendered
+        )
+        self.assertIn('1. src/auth.py:10 [SEC_SECRET_LITERAL] (CRITICAL)', rendered)
+        self.assertIn('Fix: Move key to environment variable.', rendered)
+        self.assertIn('[REMAINING] +2 finding(s): UI_TRANSITION_ALL (2)', rendered)
+        self.assertIn('[WARNINGS] 1 non-blocking warning(s) hidden in agent mode', rendered)
+
+    def test_agent_format_uses_detail_label_when_fix_prompt_absent(self) -> None:
+        rep = {
+            'passed': False,
+            'checked': ['sec_gate'],
+            'failures': ['sec_gate: 1 finding(s)'],
+            'findings': [
+                {
+                    'rule_id': 'SEC_APP_INJECTION_SQL_OR_CMD',
+                    'severity': 'high',
+                    'file': 'src/db.py',
+                    'line': 42,
+                    'message': 'SQL execute() with f-string',
+                    'detail': 'cursor.execute(f"SELECT {col}")',
+                }
+            ],
+            'warnings': [],
+        }
+        rendered = deliver_gate._to_agent_summary(rep)
+        self.assertIn('-- showing top 1', rendered)
+        self.assertIn('Detail: cursor.execute(f"SELECT {col}")', rendered)
+        self.assertNotIn('Fix: cursor.execute', rendered)
+
+    def test_single_tsx_file_skips_be_gate_and_records_repo_index_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fp = root / 'BillingPage.tsx'
+            fp.write_text(
+                'export function BillingPage() { return <div>ok</div>; }\n',
+                encoding='utf-8',
+            )
+            rep = deliver_gate.run_deliver_gate(fp, lang='en')
+            self.assertNotIn('be_gate', rep['checked'])
+            self.assertIn('ui_gate', rep['checked'])
+            self.assertIn('repo_index', rep['gate_timings_ms'])
+
+    def test_single_file_runs_vibecheck_when_explicitly_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fp = root / 'app.py'
+            fp.write_text('def ok():\n    return 1\n', encoding='utf-8')
+            fake_vc = {'passed': True, 'scanned_files': 1, 'findings': []}
+            with patch.object(
+                deliver_gate, '_run_vibecheck_preflight', return_value=fake_vc
+            ) as mock_vc:
+                rep = deliver_gate.run_deliver_gate(fp, lang='en', with_vibecheck=True)
+            mock_vc.assert_called_once()
+            self.assertIn('vibecheck', rep['checked'])
+            self.assertIn('vibecheck', rep['gate_timings_ms'])
+
+    def test_hook_block_uses_agent_summary_with_fix_prompt_and_remaining(self) -> None:
+        fake_rep = {
+            'passed': False,
+            'checked': ['sec_gate', 'be_gate'],
+            'failures': ['sec_gate: 1 finding(s)', 'be_gate: 5 finding(s)'],
+            'findings': [
+                {
+                    'rule_id': 'BE_RAW_ERROR_LEAK',
+                    'severity': 'high',
+                    'file': f'src/f{i}.py',
+                    'line': i,
+                    'message': f'leak {i}',
+                    'fix_prompt': f'Sanitize response {i}',
+                }
+                for i in range(1, 6)
+            ]
+            + [
+                {
+                    'rule_id': 'SEC_SECRET_LITERAL',
+                    'severity': 'critical',
+                    'file': 'src/auth.py',
+                    'line': 10,
+                    'message': 'hardcoded key',
+                    'fix_prompt': 'Move key to environment variable.',
+                },
+            ],
+            'warnings': ['optional warning'],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_file = root / 'src' / 'auth.py'
+            target_file.parent.mkdir(parents=True)
+            target_file.write_text('x = 1\n', encoding='utf-8')
+            ev = {
+                'cwd': str(root),
+                'hook_event_name': 'PostToolUse',
+                'tool_name': 'Edit',
+                'tool_input': {'file_path': str(target_file)},
+            }
+            buf = io.StringIO()
+            with (
+                patch.object(deliver_gate, 'run_deliver_gate', return_value=fake_rep),
+                patch.object(sys, 'stdin', io.StringIO(json.dumps(ev))),
+                patch.object(sys, 'stdout', buf),
+            ):
+                rc = deliver_gate.main(['hook'])
+        self.assertEqual(rc, 2)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload['decision'], 'block')
+        reason = payload['reason']
+        self.assertIn(
+            '[FAIL] deliver_gate: 6 finding(s), 2 gate failure(s) -- showing top 5', reason
+        )
+        self.assertIn('1. src/auth.py:10 [SEC_SECRET_LITERAL] (CRITICAL)', reason)
+        self.assertIn('Fix: Move key to environment variable.', reason)
+        self.assertIn('[REMAINING] +1 finding(s): BE_RAW_ERROR_LEAK (1)', reason)
+
     def test_ci_lint_runs_safe_workflow_checks_and_warns_when_tool_missing(self) -> None:
         import shutil
 
@@ -2628,6 +2872,31 @@ class TestDeliverGate(unittest.TestCase):
                 )
             self.assertEqual(rc_skip, 0, buf_skip.getvalue())
             self.assertNotIn('ci_lint', json.loads(buf_skip.getvalue())['checked'])
+
+    def test_single_file_rust_scopes_repo_index_to_parent_dir(self) -> None:
+        import repo_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".git").mkdir()
+            src_dir = repo / "desktop" / "src-tauri" / "src"
+            src_dir.mkdir(parents=True)
+            rs_file = src_dir / "lib.rs"
+            rs_file.write_text("pub fn add(a: i32, b: i32) -> i32 { a + b }\n", encoding="utf-8")
+
+            seen_roots: list[Path] = []
+            orig_build = repo_index.build_repo_index
+
+            def _spy_build(root: Path, *args: object, **kwargs: object):
+                seen_roots.append(Path(root).resolve())
+                return orig_build(root, *args, **kwargs)
+
+            with patch.object(repo_index, "build_repo_index", side_effect=_spy_build):
+                rep = deliver_gate.run_deliver_gate(rs_file, profile="lite")
+            self.assertTrue(rep["passed"], rep)
+            self.assertEqual(seen_roots, [src_dir.resolve()])
+            self.assertIn("repo_index", rep.get("gate_timings_ms", {}))
+
 
 if __name__ == "__main__":
     unittest.main()

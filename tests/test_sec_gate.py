@@ -1902,6 +1902,77 @@ class TestSecGate(unittest.TestCase):
             rep = sec_gate.check_path_report(fp, lang="en")
             self.assertEqual([f.rule_id for f in rep.findings], [])
 
+    def test_py_sql_allows_static_literal_set_list_join_and_flags_dynamic_append(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            safe_fp = Path(tmp) / "safe_update.py"
+            safe_fp.write_text(
+                "def update_plan(db, plan_id, name=None, price=None):\n"
+                "    updates: list[str] = []\n"
+                "    params = []\n"
+                "    if name is not None:\n"
+                "        updates.append('name=?')\n"
+                "        params.append(name)\n"
+                "    if price is not None:\n"
+                "        updates.append('price=?')\n"
+                "        params.append(price)\n"
+                "    params.append(plan_id)\n"
+                "    db.execute(f\"UPDATE plans SET {', '.join(updates)} WHERE id=?\", params)\n",
+                encoding="utf-8",
+            )
+            rep_safe = sec_gate.check_path_report(safe_fp, lang="en")
+            self.assertEqual([f.rule_id for f in rep_safe.findings], [])
+
+            unsafe_fp = Path(tmp) / "unsafe_update.py"
+            unsafe_fp.write_text(
+                "def update_plan(db, plan_id, col_expr):\n"
+                "    updates: list[str] = []\n"
+                "    updates.append(col_expr)\n"
+                '    db.execute(f"UPDATE plans SET {\', \'.join(updates)} WHERE id=?", '
+                "[plan_id])\n",
+                encoding="utf-8",
+            )
+            rep_unsafe = sec_gate.check_path_report(unsafe_fp, lang="en")
+            self.assertIn("SEC_APP_INJECTION_SQL_OR_CMD", [f.rule_id for f in rep_unsafe.findings])
+
+    def test_bare_base_mime_startswith_and_test_secret_placeholders_not_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_fp = Path(tmp) / "mime_and_fixture.py"
+            ok_fp.write_text(
+                "_ALLOWED = ('text/', 'application/json')\n"
+                "def check_ctype(raw: str) -> bool:\n"
+                "    base = raw.split(';', 1)[0].strip().lower()\n"
+                "    return any(base.startswith(prefix) for prefix in _ALLOWED)\n"
+                'ENV = {"JWT_SECRET": "milestone1-test-secret-0123456789abcdef"}\n'
+                'HDR = {"Authorization": "Bearer m1-key"}\n',
+                encoding="utf-8",
+            )
+            rep_ok = sec_gate.check_path_report(ok_fp, lang="en")
+            self.assertEqual(rep_ok.findings, [], rep_ok.findings)
+
+            bad_fp = Path(tmp) / "bad_path.py"
+            bad_fp.write_text(
+                "def in_dir(target_path: str, base: str) -> bool:\n"
+                "    return target_path.startswith(base)\n",
+                encoding="utf-8",
+            )
+            rep_bad = sec_gate.check_path_report(bad_fp, lang="en")
+            self.assertIn(
+                "SEC_APP_PATH_TRAVERSAL_OR_EXTRACT",
+                [f.rule_id for f in rep_bad.findings],
+            )
+
+    def test_semgrep_bin_lookup_is_cached_per_path_env(self) -> None:
+        from unittest.mock import patch
+
+        sec_gate._SEMGREP_BIN_CACHE.clear()
+        with (
+            patch.dict("os.environ", {"PATH": "/fake/bin/cache_test"}),
+            patch("shutil.which", return_value=None) as m_which,
+        ):
+            self.assertIsNone(sec_gate._resolve_semgrep_bin())
+            self.assertIsNone(sec_gate._resolve_semgrep_bin())
+            self.assertEqual(m_which.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
