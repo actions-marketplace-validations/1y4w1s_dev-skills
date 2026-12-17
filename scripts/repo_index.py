@@ -13,10 +13,32 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import code_ir
 import gate_common
 
-CACHE_SCHEMA = 8
+CACHE_SCHEMA = 12
 CACHE_TTL_SECONDS = 7 * 24 * 3600
+_MAX_INDEX_BYTES = 256_000
+_TEST_DIR_PARTS = frozenset({"test", "tests", "__tests__", "fixtures", "testdata", "mocks"})
+
+
+def _is_test_source_path(rel: str) -> bool:
+    parts = rel.replace("\\", "/").split("/")
+    if any(p.lower() in _TEST_DIR_PARTS for p in parts[:-1]):
+        return True
+    name = parts[-1]
+    low = name.lower()
+    if low.endswith(("_test.go", "_test.rs", "_test.py")) or low.startswith("test_"):
+        return True
+    if ".test." in low or ".spec." in low:
+        return True
+    if name.endswith("Test.java") or name.endswith("Tests.java"):
+        return True
+    return False
+
+
+def _is_generated_source(text: str) -> bool:
+    return gate_common.is_generated_source_text(text)
 SKIP_DIRS = {
     ".git", ".venv", "venv", "__pycache__", "node_modules",
     ".pytest_cache", "dist", "build", ".mypy_cache", ".ruff_cache",
@@ -182,6 +204,8 @@ class RepoIndex:
     authz_helpers_by_lang: dict[str, set[str]] = field(default_factory=dict)
     io_helpers_by_lang: dict[str, set[str]] = field(default_factory=dict)
     module_langs: dict[str, set[str]] = field(default_factory=dict)
+    sink_helpers_by_lang: dict[str, dict[str, tuple[int, str, str]]] = field(default_factory=dict)
+    sanitizer_helpers_by_lang: dict[str, set[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.module_langs and self.defined_symbols:
@@ -221,6 +245,12 @@ class RepoIndex:
 
     def authz_helpers_for_lang(self, lang: str) -> frozenset[str]:
         return frozenset(self.authz_helpers_by_lang.get(lang, set()))
+
+    def sink_helpers_for_lang(self, lang: str) -> dict[str, tuple[int, str, str]]:
+        return dict(self.sink_helpers_by_lang.get(lang, {}))
+
+    def sanitizer_helpers_for_lang(self, lang: str) -> frozenset[str]:
+        return frozenset(self.sanitizer_helpers_by_lang.get(lang, set()))
 
 
 def rel_to_module(rel: str) -> str:
@@ -916,6 +946,8 @@ def build_repo_index(
     io_fqn: set[str] = set()
     authz_by_lang: dict[str, set[str]] = {}
     io_by_lang: dict[str, set[str]] = {}
+    sinks_by_lang: dict[str, dict[str, tuple[int, str, str]]] = {}
+    sanitizers_by_lang: dict[str, set[str]] = {}
     mod_langs: dict[str, set[str]] = {}
     module_symbols: dict[str, set[str]] = {}
     imports_by_mod: dict[str, dict[str, str]] = {}
@@ -945,6 +977,13 @@ def build_repo_index(
         ):
             entry = cached
             hits += 1
+        elif st.st_size > _MAX_INDEX_BYTES:
+            entry = {
+                "schema": CACHE_SCHEMA, "sha256": "",
+                "mtime_ns": st.st_mtime_ns, "size": st.st_size,
+                "symbols": [], "imports": {}, "calls": {},
+                "authz": [], "io": [], "sinks": {}, "sanitizers": [],
+            }
         else:
             try:
                 raw = fp.read_bytes()
@@ -962,16 +1001,35 @@ def build_repo_index(
             else:
                 text = raw.decode("utf-8", errors="replace")
                 cur_mod = rel_to_module(rel)
-                if ext in PY_EXTS:
+                if _is_generated_source(text):
+                    parsed = {
+                        "symbols": [], "imports": {}, "calls": {},
+                        "authz": [], "io": [], "sinks": {}, "sanitizers": [],
+                    }
+                elif ext in PY_EXTS:
                     parsed = _index_python(text, cur_mod)
-                elif ext in JS_TS_EXTS:
-                    parsed = _index_js_ts(text, rel)
-                elif ext in GO_EXTS:
-                    parsed = _index_go(text, rel)
-                elif ext in RS_EXTS:
-                    parsed = _index_rust(text, rel)
                 else:
-                    parsed = _index_java(text, rel)
+                    is_test = _is_test_source_path(rel)
+                    if ext in JS_TS_EXTS:
+                        parsed = _index_js_ts(text, rel)
+                        ir_lang = "js"
+                    elif ext in GO_EXTS:
+                        parsed = _index_go(text, rel)
+                        ir_lang = "go"
+                    elif ext in RS_EXTS:
+                        parsed = _index_rust(text, rel)
+                        ir_lang = "rust"
+                    else:
+                        parsed = _index_java(text, rel)
+                        ir_lang = "java"
+                    if not is_test:
+                        ir_s = code_ir.analyze_file_dataflow(text, ir_lang)
+                        parsed["sinks"] = {k: list(v) for k, v in ir_s.sink_helpers.items()}
+                        parsed["sanitizers"] = sorted(ir_s.sanitizer_helpers)
+                        if ir_s.authz_helpers:
+                            parsed["authz"] = sorted(
+                                set(parsed.get("authz", [])) | set(ir_s.authz_helpers)
+                            )
                 entry = {
                     "schema": CACHE_SCHEMA, "sha256": digest,
                     "mtime_ns": st.st_mtime_ns, "size": st.st_size, **parsed,
@@ -999,6 +1057,18 @@ def build_repo_index(
             io_fqn.add(fqn)
             if lg:
                 io_by_lang.setdefault(lg, set()).add(fqn)
+        if lg and isinstance(entry.get("sinks"), dict):
+            lang_sinks = sinks_by_lang.setdefault(lg, {})
+            for s_fn, spec in entry["sinks"].items():
+                if isinstance(spec, (list, tuple)) and len(spec) == 3:
+                    tup = (int(spec[0]), str(spec[1]), str(spec[2]))
+                    lang_sinks.setdefault(s_fn, tup)
+                    lang_sinks[f"{mod}.{s_fn}"] = tup
+        if lg and isinstance(entry.get("sanitizers"), list):
+            lang_sans = sanitizers_by_lang.setdefault(lg, set())
+            for san_fn in entry["sanitizers"]:
+                lang_sans.add(str(san_fn))
+                lang_sans.add(f"{mod}.{san_fn}")
     for _ in range(3):
         changed = False
         for (c_lg, caller_fqn), callees in calls_by_fqn.items():
@@ -1048,6 +1118,8 @@ def build_repo_index(
         authz_helpers_by_lang=authz_by_lang,
         io_helpers_by_lang=io_by_lang,
         module_langs=mod_langs,
+        sink_helpers_by_lang=sinks_by_lang,
+        sanitizer_helpers_by_lang=sanitizers_by_lang,
     )
     if ctx is not None:
         ctx.repo_indexes[ctx_key] = idx_out

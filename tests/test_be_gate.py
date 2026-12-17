@@ -985,6 +985,33 @@ class TestBeGate(unittest.TestCase):
             http_hits = [f.file for f in rep.findings if f.rule_id == "BE_HTTP_MISSING_TIMEOUT"]
             self.assertEqual(http_hits, ["client.py"], rep.findings)
 
+    def test_python_builtins_and_container_methods_not_flagged_as_cross_file_n_plus_one(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "routes.py").write_text(
+                "def list(cur):\n    return cur.execute('SELECT 1')\n"
+                "def items(cur):\n    return cur.execute('SELECT 2')\n"
+                "def add(cur, v):\n    return cur.execute('INSERT INTO t VALUES (?)', (v,))\n",
+                encoding="utf-8",
+            )
+            (base / "logic.py").write_text(
+                "def transform(rows: list[dict[str, int]]) -> list[tuple[str, int]]:\n"
+                "    seen: set[str] = set()\n"
+                "    out: list[tuple[str, int]] = []\n"
+                "    for row in rows:\n"
+                "        keys = list(row.keys())\n"
+                "        for k, v in row.items():\n"
+                "            seen.add(k)\n"
+                "            out.append((k, v))\n"
+                "    return out\n",
+                encoding="utf-8",
+            )
+            rep = be_gate.check_path_report(base, lang="en")
+            n1 = [f for f in rep.findings if f.rule_id == "BE_N_PLUS_ONE_LOOP_IO"]
+            self.assertEqual(n1, [], n1)
+
     def test_go_and_rust_cross_file_n_plus_one_from_repo_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1013,6 +1040,17 @@ class TestBeGate(unittest.TestCase):
             (base / "repo.rs").write_text(
                 "pub async fn load_item(pool: &Pool) {\n"
                 '    sqlx::query("SELECT 1").fetch_one(pool).await;\n'
+                "}\n"
+                "pub async fn start(client: &reqwest::Client) {\n"
+                '    let _ = client.get("https://example.test").send().await;\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            (base / "tunnel.rs").write_text(
+                "pub trait TunnelProvider { fn start(&mut self); }\n"
+                "pub struct DisabledTunnel;\n"
+                "impl TunnelProvider for DisabledTunnel {\n"
+                "    fn start(&mut self) {}\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -1236,6 +1274,35 @@ class TestBeGate(unittest.TestCase):
             rep = be_gate.check_path_report(base / "fetcher.py", lang="en")
             n1 = [f for f in rep.findings if f.rule_id == "BE_N_PLUS_ONE_LOOP_IO"]
             self.assertEqual(n1, [], rep.findings)
+
+    def test_go_retry_and_failover_loop_not_flagged_as_n_plus_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "client.go").write_text(
+                "package main\nfunc forwardUpstream(req string) error { return http.Post(req) }\n",
+                encoding="utf-8",
+            )
+            (base / "handler.go").write_text(
+                "package main\n"
+                "func handleFailover(req string) error {\n"
+                "    for {\n"
+                "        err := forwardUpstream(req)\n"
+                "        if err == nil { return nil }\n"
+                "        if isFailoverExhausted(err) { return err }\n"
+                "    }\n"
+                "}\n"
+                "func handleBatch(reqs []string) {\n"
+                "    for _, r := range reqs {\n"
+                "        _ = forwardUpstream(r)\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rep = be_gate.check_path_report(base, lang="en")
+            n1_lines = [
+                (f.file, f.line) for f in rep.findings if f.rule_id == "BE_N_PLUS_ONE_LOOP_IO"
+            ]
+            self.assertEqual(n1_lines, [("handler.go", 11)], rep.findings)
 
 
 if __name__ == "__main__":

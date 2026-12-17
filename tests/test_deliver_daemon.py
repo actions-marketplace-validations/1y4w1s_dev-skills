@@ -183,6 +183,135 @@ class TestDeliverDaemon(unittest.TestCase):
             finally:
                 daemon.stop()
 
+    def test_check_falls_back_to_local_when_daemon_returns_401(self) -> None:
+        import json
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "ok.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+            custom_sf = Path(tmp) / "other.json"
+            daemon = deliver_daemon.DeliverDaemon(port=0, root=root, state_file=custom_sf)
+            port = daemon.start()
+            try:
+                p = subprocess.run(
+                    [
+                        sys.executable,
+                        str(deliver_daemon.SCRIPTS_DIR / "deliver_gate.py"),
+                        "check",
+                        str(root),
+                        "--daemon-port",
+                        str(port),
+                        "--profile",
+                        "standard",
+                        "--format",
+                        "json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+                data = json.loads(p.stdout)
+                self.assertEqual(data.get("status"), "PASS", data)
+                self.assertNotIn("error", data)
+            finally:
+                daemon.stop()
+
+    def test_init_refresh_preserves_existing_baseline_findings(self) -> None:
+        import json
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "app.py").write_text(
+                'import requests\ndef fetch():\n    return requests.get("https://example.com")\n',
+                encoding="utf-8",
+            )
+            dg = str(deliver_daemon.SCRIPTS_DIR / "deliver_gate.py")
+            p1 = subprocess.run(
+                [sys.executable, dg, "init", "--host", "claude", "--local", str(root)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr + p1.stdout)
+            (root / "bad2.py").write_text(
+                "import subprocess\ndef run_cmd(c: str):\n    subprocess.run(c, shell=True)\n",
+                encoding="utf-8",
+            )
+            p2 = subprocess.run(
+                [sys.executable, dg, "init", "--refresh", str(root)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+            p3 = subprocess.run(
+                [
+                    sys.executable,
+                    dg,
+                    "check",
+                    str(root),
+                    "--full-repo",
+                    "--profile",
+                    "standard",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
+            data = json.loads(p3.stdout)
+            self.assertEqual(data.get("status"), "PASS", data)
+            self.assertEqual(data.get("findings"), [])
+
+    def test_corrupted_baseline_fails_closed_as_structured_json(self) -> None:
+        import json
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "ok.py").write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+            (root / ".dev-skills.json").write_text(
+                '{"baseline": ".dev-skills-baseline.json"}', encoding="utf-8"
+            )
+            (root / ".dev-skills-baseline.json").write_text("{truncated", encoding="utf-8")
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    str(deliver_daemon.SCRIPTS_DIR / "deliver_gate.py"),
+                    "check",
+                    str(root),
+                    "--profile",
+                    "standard",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(p.returncode, 1)
+            self.assertNotIn("Traceback", p.stderr)
+            data = json.loads(p.stdout)
+            self.assertEqual(data.get("status"), "FAIL")
+            self.assertFalse(data.get("passed"))
+            self.assertTrue(
+                any("baseline" in str(x).lower() for x in data.get("failures", [])),
+                data,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
